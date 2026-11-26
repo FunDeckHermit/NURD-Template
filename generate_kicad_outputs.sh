@@ -189,16 +189,24 @@ wait_for_file() {
 
 detect_layers() {
     # Extract layer information from PCB file
-    # Look for common layer definitions and build the layer string
+    # Support up to 9-layer boards (In1.Cu through In8.Cu)
     local layers="F.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
     
-    # Try to detect inner layers
+    # Try to detect inner layers progressively
     if grep -q "In1.Cu" "$PCB"; then
         layers="F.Cu,In1.Cu,In2.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
     fi
     
     if grep -q "In3.Cu" "$PCB"; then
-        layers="F.Cu,In1.Cu,In2.Cu,In3.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
+        layers="F.Cu,In1.Cu,In2.Cu,In3.Cu,In4.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
+    fi
+    
+    if grep -q "In5.Cu" "$PCB"; then
+        layers="F.Cu,In1.Cu,In2.Cu,In3.Cu,In4.Cu,In5.Cu,In6.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
+    fi
+    
+    if grep -q "In7.Cu" "$PCB"; then
+        layers="F.Cu,In1.Cu,In2.Cu,In3.Cu,In4.Cu,In5.Cu,In6.Cu,In7.Cu,In8.Cu,B.Cu,F.Mask,B.Mask,F.Paste,B.Paste,F.SilkS,B.SilkS,Edge.Cuts"
     fi
     
     echo "$layers"
@@ -208,152 +216,224 @@ GERBER_LAYERS=$(detect_layers)
 echo "Detected gerber layers: $GERBER_LAYERS"
 
 ###############################################################################
-# Schematic PDF
+# Calculate PCB dimensions and scale factor for PDF (must be sequential)
 ###############################################################################
 
-echo "→ Exporting schematic PDF"
-if ! $KICAD_CLI sch export pdf "$SCHEMATIC" \
-    --output "$TEMP_DIR/${PROJECT_NAME}_schematic.pdf"; then
-    echo "ERROR: Exporting schematic PDF failed!"
-    exit 1
-fi
+echo "→ Calculating PCB PDF scale"
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_schematic.pdf" 15; then
-    exit 1
+# Extract Edge.Cuts coordinates and calculate board dimensions and scale
+# Target: fit within A4 landscape (210mm x 297mm) with margins
+PCB_SCALE=$(gawk '
+BEGIN { min_x=99999; max_x=-99999; min_y=99999; max_y=-99999; in_edge=0 }
+/\(layer "Edge.Cuts"/ { in_edge=1; next }
+in_edge && /\(xy +-?[0-9]/ {
+    match($0, /\(xy +-?([0-9.]+) +-?([0-9.]+)/, arr)
+    if (arr[1] != "") {
+        x = arr[1] + 0
+        y = arr[2] + 0
+        if (x < min_x) min_x = x
+        if (x > max_x) max_x = x
+        if (y < min_y) min_y = y
+        if (y > max_y) max_y = y
+    }
+}
+END {
+    w = max_x - min_x
+    h = max_y - min_y
+    if (w <= 0 || h <= 0) { print "1.0"; exit }
+    # A4 landscape: 297mm width, 210mm height; use margins (267mm x 150mm usable)
+    scale_w = 267 / w
+    scale_h = 150 / h
+    scale = (scale_w < scale_h) ? scale_w : scale_h
+    if (scale > 1.0) scale = 1.0
+    printf "%.3f", scale
+}
+' "$PCB")
+
+if [[ -z "$PCB_SCALE" ]] || [[ "$PCB_SCALE" == "0.000" ]]; then
+    PCB_SCALE="1.0"
 fi
+echo "PCB PDF scale factor: $PCB_SCALE"
 
 ###############################################################################
-# PCB PDF (direct export without multipage)
-###############################################################################
-
-echo "→ Exporting PCB PDF"
-if ! $KICAD_CLI pcb export pdf "$PCB" \
-    --layers F.Cu,B.Cu \
-    --output "$TEMP_DIR/${PROJECT_NAME}_pcb.pdf"; then
-    echo "ERROR: Exporting PCB PDF failed!"
-    exit 1
-fi
-
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_pcb.pdf" 15; then
-    exit 1
-fi
-
-###############################################################################
-# High-quality renders
+# Phase 1: Heavy exports (all parallel) — schematic, PCB PDF, renders, STEP
 ###############################################################################
 
 RENDER_WIDTH=1400
 RENDER_HEIGHT=1400
 RENDER_QUALITY="high"
+ISO_ROTATION="315,0,45"
 
-echo "→ Exporting top render"
-if ! $KICAD_CLI pcb render "$PCB" \
+echo "→ Phase 1: Launching heavy exports in parallel (schematic, PCB PDF, 3 renders, STEP)"
+
+# Schematic PDF
+$KICAD_CLI sch export pdf "$SCHEMATIC" \
+    --output "$TEMP_DIR/${PROJECT_NAME}_schematic.pdf" &
+PID_SCHEMATIC=$!
+
+# PCB PDF (multipage with all layers and scale)
+$KICAD_CLI pcb export pdf "$PCB" \
+    --layers "$GERBER_LAYERS" \
+    --common-layers "Edge.Cuts" \
+    --mode-multipage \
+    --scale "$PCB_SCALE" \
+    --output "$TEMP_DIR/${PROJECT_NAME}_pcb.pdf" &
+PID_PCB_PDF=$!
+
+# Render: top
+$KICAD_CLI pcb render "$PCB" \
     --side top \
     --quality "$RENDER_QUALITY" \
     --width "$RENDER_WIDTH" \
     --height "$RENDER_HEIGHT" \
-    --output "$TEMP_DIR/${PROJECT_NAME}_render-top.png"; then
-    echo "ERROR: Exporting top render failed!"
-    exit 1
-fi
+    --output "$TEMP_DIR/${PROJECT_NAME}_render-top.png" &
+PID_TOP=$!
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_render-top.png" 15; then
-    exit 1
-fi
-
-echo "→ Exporting bottom render"
-if ! $KICAD_CLI pcb render "$PCB" \
+# Render: bottom
+$KICAD_CLI pcb render "$PCB" \
     --side bottom \
     --quality "$RENDER_QUALITY" \
     --width "$RENDER_WIDTH" \
     --height "$RENDER_HEIGHT" \
-    --output "$TEMP_DIR/${PROJECT_NAME}_render-bottom.png"; then
-    echo "ERROR: Exporting bottom render failed!"
-    exit 1
-fi
+    --output "$TEMP_DIR/${PROJECT_NAME}_render-bottom.png" &
+PID_BOTTOM=$!
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_render-bottom.png" 15; then
-    exit 1
-fi
-
-###############################################################################
-# Isometric render
-###############################################################################
-
-ISO_ROTATION="315,0,45"
-
-echo "→ Exporting isometric render"
-if ! $KICAD_CLI pcb render "$PCB" \
+# Render: isometric
+$KICAD_CLI pcb render "$PCB" \
     --side top \
+    --zoom 0.7 \
     --quality "$RENDER_QUALITY" \
     --width "$RENDER_WIDTH" \
     --height "$RENDER_HEIGHT" \
     --rotate "$ISO_ROTATION" \
-    --output "$TEMP_DIR/${PROJECT_NAME}_render-iso.png"; then
-    echo "ERROR: Exporting isometric render failed!"
-    exit 1
-fi
+    --output "$TEMP_DIR/${PROJECT_NAME}_render-iso.png" &
+PID_ISO=$!
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_render-iso.png" 15; then
-    exit 1
-fi
-
-###############################################################################
-# Drill + map
-###############################################################################
-
-echo "→ Exporting drill files"
-if ! $KICAD_CLI pcb export drill "$PCB" \
-    --output "$TEMP_DIR/drill" \
-    --format excellon \
-    --drill-origin absolute \
-    --generate-map \
-    --map-format pdf; then
-    echo "ERROR: Exporting drill files failed!"
-    exit 1
-fi
-
-# Wait for drill files
-sleep 1
-if [[ ! -d "$TEMP_DIR/drill" ]] || [[ -z "$(find "$TEMP_DIR/drill" -maxdepth 1 -type f 2>/dev/null)" ]]; then
-    echo "ERROR: No drill files created"
-    exit 1
-fi
-
-if compgen -G "$TEMP_DIR/drill/*.pdf" > /dev/null; then
-    MAPPDF=$(ls "$TEMP_DIR/drill/"*.pdf | head -n 1)
-    [[ "$MAPPDF" != *"drill-map.pdf" ]] && mv "$MAPPDF" "$TEMP_DIR/drill/${PROJECT_NAME}_drill-map.pdf"
-fi
-
-###############################################################################
 # STEP model
-###############################################################################
-
-echo "→ Exporting STEP model"
-if ! $KICAD_CLI pcb export step "$PCB" \
+$KICAD_CLI pcb export step "$PCB" \
     --output "$TEMP_DIR/${PROJECT_NAME}_board.step" \
-    --force; then
-    echo "ERROR: Exporting STEP model failed!"
+    --force &
+PID_STEP=$!
+
+# Wait for all Phase 1 jobs and check for errors
+PHASE1_FAILED=0
+
+if ! wait "$PID_SCHEMATIC"; then
+    echo "ERROR: Schematic PDF failed!"
+    PHASE1_FAILED=1
+fi
+
+if ! wait "$PID_PCB_PDF"; then
+    echo "ERROR: PCB PDF failed!"
+    PHASE1_FAILED=1
+fi
+
+if ! wait "$PID_TOP"; then
+    echo "ERROR: Top render failed!"
+    PHASE1_FAILED=1
+fi
+
+if ! wait "$PID_BOTTOM"; then
+    echo "ERROR: Bottom render failed!"
+    PHASE1_FAILED=1
+fi
+
+if ! wait "$PID_ISO"; then
+    echo "ERROR: Isometric render failed!"
+    PHASE1_FAILED=1
+fi
+
+if ! wait "$PID_STEP"; then
+    echo "ERROR: STEP export failed!"
+    PHASE1_FAILED=1
+fi
+
+if [[ $PHASE1_FAILED -ne 0 ]]; then
     exit 1
 fi
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_board.step" 15; then
-    exit 1
-fi
+# Verify all Phase 1 output files were created
+for artifact in schematic.pdf pcb.pdf render-top.png render-bottom.png render-iso.png board.step; do
+    if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_${artifact}" 15; then
+        exit 1
+    fi
+done
+
+echo "✓ Phase 1: All heavy exports completed"
 
 ###############################################################################
-# XY placement
+# Phase 2: Lighter exports (all parallel) — BOM, placement, drill, Gerbers
 ###############################################################################
 
-echo "→ Exporting placement CSV"
-if ! $KICAD_CLI pcb export pos "$PCB" \
+echo "→ Phase 2: Launching lighter exports in parallel (BOM, placement, drill, Gerbers)"
+
+mkdir -p "$TEMP_DIR/drill"
+mkdir -p "$TEMP_DIR/gerbers"
+
+# BOM CSV
+$KICAD_CLI sch export bom "$SCHEMATIC" \
+    --fields 'Reference,Value,MPN,Footprint,${QUANTITY}' \
+    --labels 'Designator, Comment, MPN, Footprint, Quantity' \
+    --exclude-dnp \
+    --group-by "Value" \
+    --ref-range-delimiter "" \
+    --output "$TEMP_DIR/${PROJECT_NAME}_bom.csv" &
+PID_BOM=$!
+
+# Placement CSV
+$KICAD_CLI pcb export pos "$PCB" \
     --output "$TEMP_DIR/${PROJECT_NAME}_placement.csv" \
     --side both \
     --format csv \
     --units mm \
     --use-drill-file-origin \
-    --exclude-dnp; then
-    echo "ERROR: Exporting placement CSV failed!"
+    --exclude-dnp &
+PID_PLACEMENT=$!
+
+# Drill files (for drill map)
+$KICAD_CLI pcb export drill "$PCB" \
+    --output "$TEMP_DIR/drill" \
+    --format excellon \
+    --drill-origin absolute \
+    --generate-map \
+    --map-format pdf &
+PID_DRILL=$!
+
+# Gerbers
+$KICAD_CLI pcb export gerbers "$PCB" \
+    --output "$TEMP_DIR/gerbers" \
+    --layers "$GERBER_LAYERS" &
+PID_GERBERS=$!
+
+# Wait for all Phase 2 jobs and check for errors
+PHASE2_FAILED=0
+
+if ! wait "$PID_BOM"; then
+    echo "ERROR: BOM CSV failed!"
+    PHASE2_FAILED=1
+fi
+
+if ! wait "$PID_PLACEMENT"; then
+    echo "ERROR: Placement CSV failed!"
+    PHASE2_FAILED=1
+fi
+
+if ! wait "$PID_DRILL"; then
+    echo "ERROR: Drill files failed!"
+    PHASE2_FAILED=1
+fi
+
+if ! wait "$PID_GERBERS"; then
+    echo "ERROR: Gerbers failed!"
+    PHASE2_FAILED=1
+fi
+
+if [[ $PHASE2_FAILED -ne 0 ]]; then
+    exit 1
+fi
+
+# Verify all Phase 2 output files were created
+if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_bom.csv" 15; then
     exit 1
 fi
 
@@ -361,27 +441,23 @@ if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_placement.csv" 15; then
     exit 1
 fi
 
-sed -i '1s/Ref,Val,Package,PosX,PosY,Rot,Side/Designator,Val,Package,"Mid X","Mid Y",Rotation,Layer/' "$TEMP_DIR/${PROJECT_NAME}_placement.csv"
-
-###############################################################################
-# BOM (KiCad CLI)
-###############################################################################
-
-echo "→ Exporting BOM CSV"
-if ! $KICAD_CLI sch export bom "$SCHEMATIC" \
-    --fields 'Reference,Value,MPN,Footprint,${QUANTITY}' \
-    --labels 'Designator, Comment, MPN, Footprint, Quantity' \
-    --exclude-dnp \
-    --group-by "Value" \
-    --ref-range-delimiter "" \
-    --output "$TEMP_DIR/${PROJECT_NAME}_bom.csv"; then
-    echo "ERROR: Exporting BOM CSV failed!"
+sleep 1
+if [[ ! -d "$TEMP_DIR/drill" ]] || [[ -z "$(find "$TEMP_DIR/drill" -maxdepth 1 -type f 2>/dev/null)" ]]; then
+    echo "ERROR: No drill files created"
     exit 1
 fi
 
-if ! wait_for_file "$TEMP_DIR/${PROJECT_NAME}_bom.csv" 15; then
+sleep 1
+if [[ ! -d "$TEMP_DIR/gerbers" ]] || [[ -z "$(find "$TEMP_DIR/gerbers" -maxdepth 1 -type f 2>/dev/null)" ]]; then
+    echo "ERROR: No gerber files created"
     exit 1
 fi
+
+echo "✓ Phase 2: All lighter exports completed"
+
+###############################################################################
+# Post-processing: BOM, placement, drill map, Gerbers ZIP
+###############################################################################
 
 # Fix oversized Designator fields (>2048 chars) for JLCPCB/PCBWay compatibility
 gawk -i inplace -F',' 'NR==1 {print; next}
@@ -410,6 +486,34 @@ gawk -i inplace -F',' 'NR==1 {print; next}
     print  # Fallback for malformed lines
   }
 }' "$TEMP_DIR/${PROJECT_NAME}_bom.csv"
+
+# Fix placement CSV header
+sed -i '1s/Ref,Val,Package,PosX,PosY,Rot,Side/Designator,Val,Package,"Mid X","Mid Y",Rotation,Layer/' "$TEMP_DIR/${PROJECT_NAME}_placement.csv"
+
+# Rename drill map PDF
+if compgen -G "$TEMP_DIR/drill/*.pdf" > /dev/null; then
+    MAPPDF=$(ls "$TEMP_DIR/drill/"*.pdf | head -n 1)
+    [[ "$MAPPDF" != *"drill-map.pdf" ]] && mv "$MAPPDF" "$TEMP_DIR/drill/${PROJECT_NAME}_drill-map.pdf"
+fi
+
+# Export drill files for Gerbers ZIP (JLCPCB-compatible Excellon)
+$KICAD_CLI pcb export drill "$PCB" \
+    --output "$TEMP_DIR/gerbers" \
+    --format excellon \
+    --drill-origin absolute \
+    --excellon-zeros-format decimal \
+    --excellon-units mm \
+    --excellon-oval-format route
+
+# Remove Gerber Job file (if present)
+rm -f "$TEMP_DIR/gerbers/"*.gbrjob
+
+# Zip Gerbers and drill files
+(
+    cd "$TEMP_DIR/gerbers"
+    zip -r "../${PROJECT_NAME}_gerbers.zip" . > /dev/null 2>&1
+)
+rm -rf "$TEMP_DIR/gerbers"
 
 ###############################################################################
 # Interactive HTML BOM with command-line flags
@@ -454,7 +558,14 @@ else
         "$PCB" 2>&1 | tee -a "$LOG_FILE"; then
         # Check if HTML was generated
         if find "$TEMP_DIR" -maxdepth 1 -name "*.html" | grep -q .; then
-            echo "✓ Interactive BOM generated successfully"
+            # Rename the generated iBOM HTML file to match the project name
+            IBOM_FILE=$(find "$TEMP_DIR" -maxdepth 1 -name "*.html" -type f | head -n 1)
+            if [[ -n "$IBOM_FILE" ]]; then
+                mv "$IBOM_FILE" "$TEMP_DIR/${PROJECT_NAME}_ibom.html"
+                echo "✓ Interactive BOM generated and renamed to ${PROJECT_NAME}_ibom.html"
+            else
+                echo "⚠ Interactive BOM: No HTML files found"
+            fi
         else
             echo "⚠ Interactive BOM: No HTML files generated"
         fi
@@ -462,47 +573,6 @@ else
         echo "⚠ Warning: Interactive BOM generation failed (see log above)"
     fi
 fi
-
-###############################################################################
-# Gerbers → ZIP (KiCad 9, JLCPCB-Compatible)
-###############################################################################
-
-echo "→ Exporting Gerbers"
-if ! $KICAD_CLI pcb export gerbers "$PCB" \
-    --output "$TEMP_DIR/gerbers" \
-    --layers "$GERBER_LAYERS"; then
-    echo "ERROR: Exporting Gerbers failed!"
-    exit 1
-fi
-
-# Wait for gerber files
-sleep 1
-if [[ ! -d "$TEMP_DIR/gerbers" ]] || [[ -z "$(find "$TEMP_DIR/gerbers" -maxdepth 1 -type f 2>/dev/null)" ]]; then
-    echo "ERROR: No gerber files created"
-    exit 1
-fi
-
-echo "→ Exporting Drill Files (JLCPCB-compatible Excellon)"
-if ! $KICAD_CLI pcb export drill "$PCB" \
-    --output "$TEMP_DIR/gerbers" \
-    --format excellon \
-    --drill-origin absolute \
-    --excellon-zeros-format decimal \
-    --excellon-units mm \
-    --excellon-oval-format route; then
-    echo "ERROR: Exporting Drill Files failed!"
-    exit 1
-fi
-
-echo "→ Removing Gerber Job file (if present)"
-rm -f "$TEMP_DIR/gerbers/"*.gbrjob
-
-echo "→ Zipping Gerbers and Drill Files"
-(
-    cd "$TEMP_DIR/gerbers"
-    zip -r "../${PROJECT_NAME}_gerbers.zip" . > /dev/null 2>&1
-)
-rm -rf "$TEMP_DIR/gerbers"
 
 ###############################################################################
 # Report.txt
@@ -522,10 +592,20 @@ Run at: $RUN_DATETIME
 Duration: ${DURATION}s
 KiCad Type: $([ "$USE_FLATPAK" = true ] && echo "Flatpak" || echo "Native")
 
+Export strategy:
+  Phase 1 (parallel): Schematic PDF, PCB PDF, 3 renders, STEP
+  Phase 2 (parallel): BOM CSV, placement CSV, drill files, Gerbers
+
 Render settings:
   Quality: $RENDER_QUALITY
   Resolution: ${RENDER_WIDTH}x${RENDER_HEIGHT}
   Isometric rotation: $ISO_ROTATION
+  Isometric zoom: 0.7
+
+PCB PDF:
+  Mode: multipage
+  Scale: $PCB_SCALE
+  Layers: $GERBER_LAYERS
 
 Gerber layers:
   $GERBER_LAYERS
